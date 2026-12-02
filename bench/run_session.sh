@@ -355,8 +355,8 @@ for s in ${STAGES//,/ }; do
   st=$(date +%s.%N); t=$SECONDS
   if "stage_$s"; then status=ok; else status=failed; log "stage $s ($name) FAILED; continuing"; stop_server; stop_dmon; fi
   printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$s" "$name" "$status" "$st" "$(date +%s.%N)" $((SECONDS - t)) >> "$OUT/stages.tsv"
-  if [[ "$s" == 2 && "$status" != ok ]]; then
-    log "smoke test failed: nothing will be measured. Skipping to packaging."; skip_rest=1
+  if [[ ( "$s" == 1 || "$s" == 2 ) && "$status" != ok ]]; then
+    log "stage $s ($name) failed: nothing can be measured. Skipping to packaging."; skip_rest=1
     [[ ",$STAGES," == *",9,"* ]] && stage_9; exit 1
   fi
 done

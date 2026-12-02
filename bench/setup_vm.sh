@@ -54,7 +54,7 @@ if ! "$PY" -c "import sglang, sys; sys.exit(0 if sglang.__version__=='$SGLANG_VE
 fi
 log "installing client/analysis deps"
 uv pip install --python "$PY" -q httpx orjson pyyaml numpy pyarrow pandas matplotlib \
-  datasets safetensors pytest py-spy "huggingface_hub[cli]"
+  "datasets>=3.0" safetensors pytest py-spy "huggingface_hub[cli]<1.0"  # old datasets breaks on pyarrow>=21
 "$PY" - <<'EOF' || die "import check failed"
 import torch, sglang, transformers
 print("torch", torch.__version__, "cuda", torch.version.cuda, "avail", torch.cuda.is_available())
