@@ -17,3 +17,4 @@ bench/work/
 external/
 bench/logs/
 .uv_cache/
+.ssh/
