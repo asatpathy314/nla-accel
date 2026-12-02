@@ -6,6 +6,7 @@
 #   bash bench/run_session.sh --stages 0,1,2,3      # subset
 #   bash bench/run_session.sh --dry-run             # print plan only
 #   bash bench/run_session.sh --n 200 --passes 3    # (defaults)
+#   bash bench/run_session.sh --resume bench/results/<run> --stages 4,9   # redo stages in place
 #
 # Stages run in priority order. Before each optional stage the budget guard checks
 # that its estimated minutes still fit; if not, it and all later optional stages are
@@ -18,7 +19,7 @@ BENCH="$PROJ/bench"
 cd "$PROJ"
 
 # ── Arguments ───────────────────────────────────────────────────────────────
-BUDGET_MIN=110; DRY=0; STAGES="0,1,2,3,4,5,6,7,8,9"; N=200; PASSES=3; TAG=""
+BUDGET_MIN=110; DRY=0; STAGES="0,1,2,3,4,5,6,7,8,9"; N=200; PASSES=3; TAG=""; RESUME=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --budget-minutes) BUDGET_MIN="$2"; shift 2;;
@@ -27,6 +28,7 @@ while [[ $# -gt 0 ]]; do
     --n) N="$2"; shift 2;;
     --passes) PASSES="$2"; shift 2;;
     --tag) TAG="_$2"; shift 2;;
+    --resume) RESUME="$2"; shift 2;;
     -h|--help) sed -n 2,14p "$0"; exit 0;;
     *) echo "unknown arg $1"; exit 2;;
   esac
@@ -73,13 +75,21 @@ GPU_SLUG=$(echo "$GPU_NAME" | sed 's/NVIDIA //; s/[^A-Za-z0-9]\+/-/g; s/-$//')
 SGL_VER=$("$PY" -c "import sglang; print(sglang.__version__)")
 RUN_ID="$(date +%Y%m%d_%H%M)_${GPU_SLUG}_sglang${SGL_VER}${TAG}"
 OUT="$BENCH/results/$RUN_ID"
+if [[ -n "$RESUME" ]]; then   # re-run some stages into an existing results folder
+  OUT="$(cd "$RESUME" && pwd)"; RUN_ID="$(basename "$OUT")"
+  grep -q "$GPU_SLUG" <<< "$RUN_ID" || { echo "refusing: $RUN_ID is not from $GPU_NAME"; exit 1; }
+fi
 mkdir -p "$OUT" "$WORK"
 LOG="$OUT/session.log"
 exec > >(tee -a "$LOG") 2>&1
 T0=$SECONDS
 echo "run_id=$RUN_ID gpu='$GPU_NAME' budget=${BUDGET_MIN}min"
-printf "stage\tname\tstatus\tstart_unix\tend_unix\tseconds\n" > "$OUT/stages.tsv"
-printf "gpu_name\t%s\nsglang\t%s\nrun_id\t%s\n" "$GPU_NAME" "$SGL_VER" "$RUN_ID" > "$OUT/run_info.tsv"
+if [[ -z "$RESUME" ]]; then
+  printf "stage\tname\tstatus\tstart_unix\tend_unix\tseconds\n" > "$OUT/stages.tsv"
+  printf "gpu_name\t%s\nsglang\t%s\nrun_id\t%s\n" "$GPU_NAME" "$SGL_VER" "$RUN_ID" > "$OUT/run_info.tsv"
+else
+  echo "resuming into $OUT (stages $STAGES); later rows in stages.tsv supersede earlier ones"
+fi
 
 log() { printf '[%s +%dm] %s\n' "$(date +%H:%M:%S)" $(( (SECONDS - T0) / 60 )) "$*"; }
 remaining_min() { echo $(( BUDGET_MIN - (SECONDS - T0) / 60 )); }
@@ -266,15 +276,32 @@ stage_4() {
   client pyspy "$d/client_during_pyspy.jsonl" --duration 170 &
   local cpid=$!
   sleep 5
-  log "py-spy record 90 s (python frames, subprocesses)"
-  "$PYSPY" record --pid "$pid" --subprocesses --rate 200 --duration 90 --format speedscope \
-    -o "$d/pyspy.speedscope.json" > "$d/pyspy.log" 2>&1 || log "WARN: py-spy python capture failed"
-  log "py-spy record 60 s (--native)"
-  "$PYSPY" record --pid "$pid" --subprocesses --rate 200 --duration 60 --native --format speedscope \
-    -o "$d/pyspy_native.speedscope.json" > "$d/pyspy_native.log" 2>&1 || log "WARN: py-spy native capture failed"
+  # py-spy 0.4.4 segfaults with --subprocesses on this server, so attach one py-spy
+  # per process (main = HTTP + tokenizer manager, scheduler, detokenizer), in parallel.
+  local procs=("main:$pid")
+  local p
+  for t in scheduler detokenizer; do
+    p=$(pgrep -f "^sglang::$t" | head -1); [[ -n "$p" ]] && procs+=("$t:$p")
+  done
+  record_all() {  # record_all <duration> <suffix> [extra py-spy args]
+    local dur="$1" sfx="$2"; shift 2
+    local pids=() e
+    for e in "${procs[@]}"; do
+      "$PYSPY" record --pid "${e#*:}" --rate 200 --duration "$dur" --format speedscope "$@" \
+        -o "$d/pyspy_${e%%:*}${sfx}.speedscope.json" > "$d/pyspy_${e%%:*}${sfx}.log" 2>&1 &
+      pids+=($!)
+    done
+    local ok=0
+    for p in "${pids[@]}"; do wait "$p" || ok=1; done
+    return $ok
+  }
+  log "py-spy record 90 s, python frames: ${procs[*]}"
+  record_all 90 "" || log "WARN: a py-spy python capture failed"
+  log "py-spy record 60 s, --native"
+  record_all 60 "_native" --native || log "WARN: a py-spy native capture failed"
   wait "$cpid"
   stop_server
-  [[ -s "$d/pyspy.speedscope.json" ]]
+  ls "$d"/pyspy_main.speedscope.json "$d"/pyspy_scheduler.speedscope.json >/dev/null 2>&1
 }
 
 stage_5() {

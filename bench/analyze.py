@@ -735,10 +735,15 @@ def analyze(run: Path) -> str:
         missing.append("server timestamps (stage 5)")
 
     # ── py-spy
-    ss = run / "pyspy" / "pyspy.speedscope.json"
-    if ss.exists():
+    # One file per process (pyspy_<proc>.speedscope.json); legacy single file too.
+    ss_files = [p for p in sorted((run / "pyspy").glob("pyspy*.speedscope.json"))
+                if "_native" not in p.name] if (run / "pyspy").exists() else []
+    if ss_files:
         titles = read_process_titles(run / "pyspy" / "processes.txt")
-        prof = parse_speedscope(ss, titles)
+        prof: dict[str, Counter] = defaultdict(Counter)
+        for f in ss_files:
+            for proc, c in parse_speedscope(f, titles).items():
+                prof[proc].update(c)
         during = read_jsonl(run / "pyspy" / "client_during_pyspy.jsonl")
         n_expl_90s = None
         if during:
@@ -754,8 +759,10 @@ def analyze(run: Path) -> str:
                "ms/expl = active CPU seconds ÷ explanations completed in the window (estimated from "
                "the concurrent client log). Threads of one process are summed.", "",
                md_table(["process", "stage (by function name)", "CPU s", "share in process", "ms / expl"], rows), ""]
-        if (run / "pyspy" / "pyspy_native.speedscope.json").exists():
-            md += ["A 60 s `--native` capture is in `pyspy/pyspy_native.speedscope.json` (open at speedscope.app).", ""]
+        nat = sorted((run / "pyspy").glob("*_native.speedscope.json"))
+        if nat:
+            md += ["60 s `--native` captures (open at speedscope.app): "
+                   + ", ".join(f"`pyspy/{p.name}`" for p in nat), ""]
     else:
         missing.append("py-spy flame graphs (stage 4)")
 
