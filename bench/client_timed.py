@@ -133,7 +133,7 @@ def main() -> None:
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     t_begin = time.perf_counter()
-    n_done = n_tags = 0
+    n_done = n_tags = n_err = 0
     with open(args.out, "w") as f:
         i = 0
         while True:
@@ -143,7 +143,16 @@ def main() -> None:
             elif i >= args.n:
                 break
             r = i % len(vecs)
-            row = timed_generate(client, vecs[r])
+            try:
+                row = timed_generate(client, vecs[r])
+            except Exception as e:  # e.g. a profiler stalls the server past the timeout
+                f.write(json.dumps({"idx": i, "row": r, "label": args.label,
+                                    "error": f"{type(e).__name__}: {e}",
+                                    "wall_error": time.time()}) + "\n")
+                f.flush()
+                n_err += 1
+                i += 1
+                continue
             row.update({"idx": i, "row": r, "label": args.label,
                         **{k: v[r] for k, v in meta.items()}})
             f.write(json.dumps(row) + "\n")
@@ -154,7 +163,7 @@ def main() -> None:
     el = time.perf_counter() - t_begin
     print(f"[client_timed] {args.label}: {n_done} requests in {el:.1f}s = "
           f"{el / max(n_done, 1):.3f} s/expl, {n_done / el:.3f} expl/s, "
-          f"tags {n_tags}/{n_done}", flush=True)
+          f"tags {n_tags}/{n_done}, errors {n_err}", flush=True)
 
 
 if __name__ == "__main__":

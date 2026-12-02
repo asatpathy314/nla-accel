@@ -24,7 +24,9 @@ bash bench/run_session.sh 2>&1 | tee bench/logs/session.log # ~75-100 min, unatt
 ```
 
 Options: `--budget-minutes 90`, `--stages 0,1,2,3,9`, `--n 200 --passes 3`,
-`--tag fp8` (appended to the results folder name).
+`--tag fp8` (appended to the results folder name), and
+`--resume bench/results/<run> --stages 4,9` to redo some stages into an existing
+results folder (later rows in `stages.tsv` supersede earlier ones).
 
 The driver stops early if the smoke test (stage 2) fails: check
 `bench/results/<run>/smoke/` and the `server_smoke.log`, fix, re-run.
@@ -60,6 +62,12 @@ scp ubuntu@<vm-ip>:/path/to/comp-arch-proj/bench/results/<run>.tar.gz .
 
 ## Notes
 
+- **Server timestamps.** SGLang 0.5.6 forwards a non-streaming request's output only every
+  50 tokens, so `meta_info.prefill_finished_ts` marks token 50, not the first token.
+  `analyze.py` takes decode time from the nsys step period instead (stage 6 is needed for
+  a correct view 1).
+- **py-spy** 0.4.4 segfaults with `--subprocesses` here; stage 4 attaches one py-spy per
+  process. Blocking sampling slows requests ~24%; native capture uses `--nonblocking`.
 - **GPU counters.** If `/proc/driver/nvidia/params` shows `RmProfilingAdminOnly: 1`,
   `run_session.sh` runs nsys under `sudo` (setup writes the modprobe option that lifts
   the restriction after a reboot).

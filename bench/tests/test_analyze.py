@@ -36,15 +36,33 @@ def _row():
             "total_ms": 5.0 + 150 + 512 + 2 + 0.11, "meta_info": m}
 
 
-def test_request_breakdown_sums():
-    b = A.request_breakdown(_row())
+def test_request_breakdown_with_step_period():
+    # fixture: received .200, sent .204, token-50 stamp .236, finished .712; 27 tokens
+    b = A.request_breakdown(_row(), step_ms=12.5)
     assert b["http_parse"] == pytest.approx(150, abs=0.01)
     assert b["tokenizer_ipc"] == pytest.approx(4, abs=0.01)
+    assert b["sched_build"] == pytest.approx(0.41 + 1.02, abs=0.01)   # queue_time + launch delay
     assert b["prefill"] == pytest.approx(21.4)
-    assert b["sched_queue"] == pytest.approx(32 - 21.4, abs=0.01)
-    assert b["decode"] == pytest.approx(476, abs=0.01)
-    assert b["_tpot_ms"] == pytest.approx(476 / 26, abs=0.01)
+    assert b["decode"] == pytest.approx(26 * 12.5)                     # (n-1) steps
+    after = 508 - 1.43 - 21.4                                          # sent -> finished, minus the above
+    assert b["sched_other"] == pytest.approx(after - 325, abs=0.01)
+    assert b["_ttft_ms"] == pytest.approx(4 + 1.43 + 21.4, abs=0.01)
+    assert "_tok50_ms" not in b                                        # only 27 tokens < 50
     assert b["_sum_ms"] == pytest.approx(b["_total_ms"], rel=0.01)
+
+
+def test_request_breakdown_without_step_period():
+    b = A.request_breakdown(_row())
+    assert b["sched_other"] == 0.0
+    assert b["decode"] == pytest.approx(508 - 1.43 - 21.4, abs=0.01)
+
+
+def test_request_breakdown_tok50_stamp():
+    r = _row()
+    r["meta_info"] = {**r["meta_info"], "completion_tokens": 150}
+    b = A.request_breakdown(r, step_ms=12.5)
+    assert b["_tok50_ms"] == pytest.approx(36, abs=0.01)
+    assert b["_tpot_tsderived_ms"] == pytest.approx(476 / 100, abs=0.01)
 
 
 def test_request_breakdown_missing_ts():
@@ -84,7 +102,7 @@ def test_speedscope(tmp_path):
     main = prof["main (http + tokenizer manager)"]
     assert main["tokenize_one_request"] == pytest.approx(w)
     assert main["generate_request"] == pytest.approx(w)
-    assert main["http_parse_validate"] == pytest.approx(w)
+    assert main["http: pydantic validation"] == pytest.approx(w)
     assert main["other"] == pytest.approx(w)
     sch = prof["sglang::scheduler"]
     assert sch["forward_batch_generation"] == pytest.approx(2 * w)
@@ -165,6 +183,18 @@ def test_nsys_timeline(tmp_path):
     assert tl["metrics_decode"]["DRAM read bandwidth %"] == pytest.approx(85)
     assert tl["metrics_decode"]["SMs active %"] == pytest.approx(60)
     assert tl["metrics_all"]["DRAM read bandwidth %"] == pytest.approx(47.5)
+
+
+def test_decode_step_stats():
+    ms = 1_000_000
+    g = [(0, 12 * ms), (13 * ms, 25 * ms), (26 * ms, 38 * ms),      # request 1: period 13, replay 12
+         (700 * ms, 712 * ms), (713 * ms, 725 * ms)]                 # request 2 after a 662 ms gap
+    s = A.decode_step_stats(g)
+    assert s["step_replay_ms"] == pytest.approx(12)
+    assert s["step_period_ms"] == pytest.approx(13)
+    assert s["step_host_gap_ms"] == pytest.approx(1)
+    assert s["between_request_gap_ms"] == pytest.approx(674)
+    assert s["n_request_gaps"] == 1
 
 
 def test_nsys_kernel_table(tmp_path):
@@ -265,3 +295,19 @@ def test_analyze_end_to_end(tmp_path):
     assert "s per explanation" in out and "Table 2" in out
     assert (run / "figures" / "fig1_stage_breakdown.png").exists()
     assert (run / "summary.md").exists()
+
+
+@pytest.mark.parametrize("frames,expected", [
+    ([{"name": "process_batch_result_decode", "file": "x.py"},
+      {"name": "synchronize", "file": "torch/cuda/streams.py"}], "gpu_wait (stream synchronize)"),
+    ([{"name": "generate_request", "file": "http_server.py"},
+      {"name": "raw_decode", "file": "/usr/lib/python3.10/json/decoder.py"}], "http: JSON decode"),
+    ([{"name": "request_body_to_args", "file": "fastapi/dependencies/utils.py"},
+      {"name": "validate_python", "file": "pydantic/type_adapter.py"}], "http: pydantic validation"),
+    ([{"name": "serve", "file": "uvicorn/server.py"},
+      {"name": "__instancecheck__", "file": "abc.py"}], "http_parse_validate"),
+    ([{"name": "recv_requests", "file": "scheduler.py"},
+      {"name": "recv_pyobj", "file": "zmq/sugar/socket.py"}], "recv_requests"),
+])
+def test_classify_stack(frames, expected):
+    assert A.classify_stack(frames) == expected

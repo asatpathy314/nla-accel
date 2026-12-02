@@ -36,7 +36,8 @@ QWEN7B = dict(hidden=3584, inter=18944, q_out=3584, kv_out=512, vocab=152064)
 def read_jsonl(p: Path) -> list[dict]:
     if not p.exists():
         return []
-    return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+    rows = [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+    return [r for r in rows if "error" not in r]   # failed requests are logged, not timed
 
 
 def pct(xs: list[float], q: float) -> float:
@@ -80,7 +81,7 @@ PREFILL_RE = re.compile(
     r"Prefill batch(?: \[\d+\])?, #new-seq: (?P<new_seq>\d+), #new-token: (?P<new_token>\d+), "
     r"#cached-token: (?P<cached>\d+), token usage: (?P<usage>[\d.]+), "
     r"#running-req: (?P<running>\d+), #queue-req: (?P<queue>\d+)")
-BACKEND_RE = re.compile(r"attention_backend='?(?P<b>[\w-]+)'?")
+BACKEND_RE = re.compile(r"[ (]attention_backend='(?P<b>[\w-]+)'")
 
 
 def parse_server_log(text: str) -> dict:
@@ -95,56 +96,71 @@ def parse_server_log(text: str) -> dict:
         "prefill_lines": len(pre),
         "prefill_new_tokens": [int(p["new_token"]) for p in pre],
         "cached_tokens": [int(p["cached"]) for p in pre],
-        "attention_backend": backends[-1] if backends else None,
+        "attention_backend": backends[0] if backends else None,
     }
 
 
 # ── Per-request stage breakdown from client timers + server timestamps ─────
+# SGLang 0.5.6 sends a non-streaming request's output to the tokenizer manager
+# only every DEFAULT_FORCE_STREAM_INTERVAL = 50 tokens
+# (scheduler_output_processor_mixin.py:825), so meta_info "prefill_finished_ts"
+# is the arrival of token 50, NOT the first token. It is not used as a stage
+# boundary. Decode comes from the nsys step period instead; the scheduler's own
+# durations (queue_time, prefill_launch_delay, prefill_launch_latency) cover the
+# time before decode, and whatever is left is shown as an explicit residual.
+FORCE_STREAM_INTERVAL = 50
 STAGE_ORDER = [
     ("client_embed", "Client: embed build"),
     ("client_serialize", "Client: JSON serialization"),
-    ("http_parse", "HTTP transfer + parse/validation"),
+    ("http_parse", "HTTP transfer + FastAPI parse/validation"),
     ("tokenizer_ipc", "Tokenizer manager + IPC send"),
-    ("sched_queue", "Scheduler receive + queue"),
+    ("sched_build", "Scheduler: queue + batch/tensor build"),
     ("prefill", "Prefill"),
     ("decode", "Decode"),
-    ("response", "Response return"),
+    ("sched_other", "Scheduler: unattributed residual"),
+    ("response", "Detokenize + response return"),
     ("client_parse", "Client: JSON parse + extract"),
 ]
 
 
-def request_breakdown(r: dict) -> dict | None:
-    """ms per stage for one request; None if server timestamps are missing."""
+def request_breakdown(r: dict, step_ms: float | None = None) -> dict | None:
+    """ms per stage for one request; None if server timestamps are missing.
+
+    step_ms: decode step period (start-to-start of consecutive CUDA-graph replays
+    from nsys). Decode = (completion_tokens - 1) * step_ms, because the first
+    token comes out of prefill. Without it, decode absorbs the residual."""
     m = r.get("meta_info", {})
-    need = ("request_received_ts", "request_sent_to_scheduler_ts",
-            "prefill_finished_ts", "decode_finished_ts")
+    need = ("request_received_ts", "request_sent_to_scheduler_ts", "decode_finished_ts")
     if not all(k in m for k in need):
         return None
     ms = lambda a, b: (b - a) * 1e3  # noqa: E731
+    n = m.get("completion_tokens", 0)
     b = {
         "client_embed": r["embed_ms"],
         "client_serialize": r["serialize_ms"],
         "http_parse": ms(r["wall_send"], m["request_received_ts"]),
         "tokenizer_ipc": ms(m["request_received_ts"], m["request_sent_to_scheduler_ts"]),
-        "decode": ms(m["prefill_finished_ts"], m["decode_finished_ts"]),
+        "sched_build": ((m.get("queue_time") or 0) + (m.get("prefill_launch_delay") or 0)) * 1e3,
+        "prefill": (m.get("prefill_launch_latency") or 0) * 1e3,
         "response": ms(m["decode_finished_ts"], r["wall_recv"]),
         "client_parse": r["parse_ms"] + r["extract_ms"],
     }
-    to_first = ms(m["request_sent_to_scheduler_ts"], m["prefill_finished_ts"])
-    # Split "sent to scheduler -> first token at tokenizer manager" using the
-    # scheduler's own durations when --enable-metrics provided them.
-    lat = m.get("prefill_launch_latency")
-    if lat is not None:
-        b["prefill"] = lat * 1e3
-        b["sched_queue"] = to_first - b["prefill"]
+    after = ms(m["request_sent_to_scheduler_ts"], m["decode_finished_ts"]) - b["sched_build"] - b["prefill"]
+    if step_ms:
+        b["decode"] = max(n - 1, 0) * step_ms
+        b["sched_other"] = after - b["decode"]
     else:
-        b["prefill"] = to_first
-        b["sched_queue"] = 0.0
+        b["decode"], b["sched_other"] = after, 0.0
     b["_queue_time_ms"] = (m.get("queue_time") or 0) * 1e3
     b["_prefill_launch_delay_ms"] = (m.get("prefill_launch_delay") or 0) * 1e3
-    b["_ttft_ms"] = ms(m["request_received_ts"], m["prefill_finished_ts"])
-    n = m.get("completion_tokens", 0)
-    b["_tpot_ms"] = b["decode"] / (n - 1) if n > 1 else float("nan")
+    # TTFT (server view): received -> prefill done (residual not included).
+    b["_ttft_ms"] = b["tokenizer_ipc"] + b["sched_build"] + b["prefill"]
+    b["_ttft_client_ms"] = b["client_embed"] + b["client_serialize"] + b["http_parse"] + b["_ttft_ms"]
+    # What the server timestamp really marks: token FORCE_STREAM_INTERVAL.
+    if "prefill_finished_ts" in m and n > FORCE_STREAM_INTERVAL:
+        b["_tok50_ms"] = ms(m["request_received_ts"], m["prefill_finished_ts"])
+        b["_tpot_tsderived_ms"] = (ms(m["prefill_finished_ts"], m["decode_finished_ts"])
+                                   / (n - FORCE_STREAM_INTERVAL))
     b["_e2e_server_ms"] = (m.get("e2e_latency") or 0) * 1e3
     b["_total_ms"] = r["total_ms"]
     b["_sum_ms"] = sum(b[k] for k, _ in STAGE_ORDER)
@@ -170,8 +186,25 @@ PYSPY_STAGES = [
 HTTP_FILE_RE = re.compile(r"(pydantic|fastapi|starlette|uvicorn|orjson|json/)")
 
 
+def classify_leaf(f: dict) -> str | None:
+    """Leaf-level categories that say what the CPU is actually doing."""
+    name, file = f.get("name", ""), f.get("file", "") or ""
+    if name == "synchronize" and file.endswith("streams.py"):
+        return "gpu_wait (stream synchronize)"     # scheduler blocked on the GPU, not CPU work
+    if "json" in file and name in ("raw_decode", "decode", "loads"):
+        return "http: JSON decode"
+    if "pydantic" in file or name in ("validate_python", "validate_json"):
+        return "http: pydantic validation"
+    return None
+
+
 def classify_stack(frames: list[dict]) -> str:
-    """frames: root..leaf list of {'name','file'}."""
+    """frames: root..leaf list of {'name','file'}. Leaf category first, then the
+    innermost known SGLang stage function, then HTTP-stack files."""
+    if frames:
+        c = classify_leaf(frames[-1])
+        if c:
+            return c
     for f in reversed(frames):
         for stage, rx in PYSPY_STAGES:
             if rx.search(f.get("name", "")):
@@ -185,7 +218,8 @@ def classify_stack(frames: list[dict]) -> str:
 PROC_RE = re.compile(r"[Pp]rocess (\d+)")
 
 
-def parse_speedscope(path: Path, titles: dict[int, str], rate_hz: float = 200.0) -> dict:
+def parse_speedscope(path: Path, titles: dict[int, str], rate_hz: float = 200.0,
+                     default_title: str | None = None) -> dict:
     """Returns {process_title: Counter(stage -> CPU seconds)}.
 
     py-spy names each profile 'Process <pid> Thread <tid> "<name>"' and, with
@@ -215,7 +249,7 @@ def parse_speedscope(path: Path, titles: dict[int, str], rate_hz: float = 200.0)
                     if tm and p is not None:
                         titles.setdefault(p, tm.group(0))
                 fr = fr[1:]
-            title = titles.get(p, f"pid {p}" if p else "unknown")
+            title = titles.get(p) or default_title or (f"pid {p}" if p else "unknown")
             out[title][classify_stack(fr)] += w * scale
     return out
 
@@ -334,6 +368,26 @@ def pick_metrics(names) -> dict[str, str]:
     return out
 
 
+STEP_GAP_MS = 50.0   # a gap longer than this between graph replays = next request
+
+
+def decode_step_stats(graphs: list[tuple[int, int]]) -> dict:
+    """Decode step timing from consecutive CUDA-graph replays (one replay = one
+    decode step at batch size 1). Period = start-to-start within a request."""
+    if len(graphs) < 3:
+        return {}
+    dur = [(e - s) / 1e6 for s, e in graphs]
+    per = [(graphs[i + 1][0] - graphs[i][0]) / 1e6 for i in range(len(graphs) - 1)]
+    inreq = [p for p in per if p < STEP_GAP_MS]
+    gaps = [p for p in per if p >= STEP_GAP_MS]
+    return {"step_replay_ms": st.median(dur), "step_replay_p95_ms": pct(dur, .95),
+            "step_period_ms": st.median(inreq) if inreq else float("nan"),
+            "step_period_p95_ms": pct(inreq, .95),
+            "step_host_gap_ms": (st.median(inreq) - st.median(dur)) if inreq else float("nan"),
+            "between_request_gap_ms": st.median(gaps) if gaps else float("nan"),
+            "n_request_gaps": len(gaps)}
+
+
 def timeline_analysis(sqlite: Path) -> dict:
     con = sqlite3.connect(sqlite)
     ks = nsys_kernels(con)
@@ -351,6 +405,7 @@ def timeline_analysis(sqlite: Path) -> dict:
     res = {"window_s": window / 1e9, "busy_frac": busy / window, "idle_frac": 1 - busy / window,
            "decode_frac": decode / window, "nongraph_frac": nongraph / window,
            "n_graph_launches": len(graphs), "n_kernels": len(ks)}
+    res.update(decode_step_stats(sorted(graphs)))
     mets = nsys_gpu_metrics(con)
     res["metric_names"] = sorted(mets)
     pick = pick_metrics(mets)
@@ -372,8 +427,8 @@ def timeline_analysis(sqlite: Path) -> dict:
 
 # ── Kernel → layer-type classification ──────────────────────────────────────
 KERNEL_CLASSES = [
-    ("attention", re.compile(r"(flashinfer|BatchPrefill|BatchDecode|attention|fmha|flash_fwd|SinglePrefill|MergeStates)", re.I)),
-    ("norms/elementwise", re.compile(r"(rmsnorm|layernorm|norm_kernel|silu|gelu|act_and_mul|rotary|rope|elementwise|vectorized|unrolled|copy|cat|fill|index|scatter|gather|embedding|reduce_kernel|add_kernel)", re.I)),
+    ("attention", re.compile(r"(BatchPrefill|BatchDecode|SinglePrefill|SingleDecode|MergeState|attention|fmha|flash_fwd)", re.I)),
+    ("norms/elementwise", re.compile(r"(RMSNorm|LayerNorm|norm_kernel|silu|gelu|act_and_mul|Rotary|rope|elementwise|vectorized|unrolled|copy|cat_|fill|index|scatter|gather|embedding|reduce_kernel|add_kernel)", re.I)),
     ("sampling", re.compile(r"(sampl|topk|top_k|top_p|argmax|softmax|multinomial|exponential|gumbel|renorm)", re.I)),
     ("gemm (unattributed)", re.compile(r"(gemm|cutlass|sm80_xmma|sm90_xmma|ampere_.*gemm|cublas|splitK|matmul|nvjet)", re.I)),
 ]
@@ -564,7 +619,8 @@ def hbar(path: Path, labels: list[str], values: list[float], title: str, xlabel:
         ax.text(v + vmax * 0.01, yi, value_fmt.format(v), va="center", fontsize=8, color=INK)
     ax.set_yticks(y, labels, fontsize=9, color=INK)
     ax.set_xlabel(xlabel, fontsize=9, color=INK2)
-    ax.set_title(title, fontsize=10, color=INK, loc="left")
+    import textwrap
+    ax.set_title(textwrap.fill(title, 60), fontsize=10, color=INK, loc="left")
     ax.set_xlim(0, vmax * 1.15)
     for s in ("top", "right", "left"):
         ax.spines[s].set_visible(False)
@@ -609,7 +665,10 @@ def analyze(run: Path) -> str:
 
     # Stages
     if (run / "stages.tsv").exists():
-        lines = [l.split("\t") for l in (run / "stages.tsv").read_text().splitlines()[1:]]
+        latest = {}
+        for l in (run / "stages.tsv").read_text().splitlines()[1:]:
+            latest[l.split("\t")[0]] = l.split("\t")
+        lines = [latest[k] for k in sorted(latest, key=int)]
         md += ["## Session stages", "", md_table(["#", "stage", "status", "seconds"],
                [[l[0], l[1], l[2], l[5] if len(l) > 5 else ""] for l in lines]), ""]
     if (run / "server_startup.tsv").exists():
@@ -634,6 +693,7 @@ def analyze(run: Path) -> str:
         S = stats_of(clean_rows)
         spread = (max(p["mean_s"] for p in per) / min(p["mean_s"] for p in per) - 1) if per else 0
         gpu_h = EXPLANATIONS_FOR_PROJECTION * S["mean_s"] / 3600
+        S["expl_per_s"] = mean([p["expl_per_s"] for p in per])
         tables["clean"] = S
         md += ["## Headline (clean passes, no instrumentation)", "",
                f"- **{S['mean_s']:.3f} s per explanation** (p50 {S['p50_s']:.3f}, p95 {S['p95_s']:.3f}); "
@@ -683,53 +743,82 @@ def analyze(run: Path) -> str:
                          "gen tok/s (mean)", "cached/new prefill tokens"], rows), ""]
         tables["logs"] = logs
 
-    # ── Stage breakdown from server timestamps (stage 5)
+    # ── GPU timeline first: its decode step period feeds view 1 and Table 2.
+    tl_db = run / "nsys_timeline" / "nsys_timeline.sqlite"
+    tl = timeline_analysis(tl_db) if tl_db.exists() else {}
+    step_ms = tl.get("step_period_ms") if tl else None
+    if step_ms != step_ms:  # NaN
+        step_ms = None
+
+    # ── Stage breakdown from client timers + server timestamps (stage 5)
     ts_rows = read_jsonl(run / "timestamps" / "pass.jsonl")
-    bd = [b for b in (request_breakdown(r) for r in ts_rows) if b]
+    bd = [b for b in (request_breakdown(r, step_ms) for r in ts_rows) if b]
     model_dir = find_model_dir()
     wbytes, wsrc = weight_bytes_per_step(model_dir)
     bw = spec_bw(gpu)
+    floor_ms = wbytes / (bw * 1e9) * 1e3 if bw else float("nan")
     if bd:
         means = {k: mean([b[k] for b in bd]) for k, _ in STAGE_ORDER}
         tot = mean([b["_total_ms"] for b in bd])
         sm = mean([b["_sum_ms"] for b in bd])
+        dec_src = (f"decode = (output tokens − 1) × {step_ms:.2f} ms step period from the nsys timeline"
+                   if step_ms else "decode = remainder after the scheduler's own durations (no nsys step period)")
         md += ["## View 1: wall-clock per explanation by stage", "",
-               f"From client timers plus server timestamps (`--enable-metrics`, {len(bd)} requests). "
-               "Server timestamps are `time.time()` on the same host as the client.", "",
+               f"Client timers + server timestamps (`--enable-metrics`, {len(bd)} requests; `time.time()` on the "
+               f"same host); scheduler stages from the server's `queue_time`, `prefill_launch_delay`, "
+               f"`prefill_launch_latency`; {dec_src}. The server's `prefill_finished_ts` is NOT the first token: "
+               f"SGLang 0.5.6 forwards a non-streaming request's output only every {FORCE_STREAM_INTERVAL} tokens, "
+               "so that stamp marks token 50 and is not used as a boundary.", "",
                md_table(["stage", "ms / explanation", "share"],
                         [[lbl, means[k], f"{100*means[k]/tot:.1f}%"] for k, lbl in STAGE_ORDER]
                         + [["**sum of stages**", sm, f"{100*sm/tot:.1f}%"], ["**client end-to-end**", tot, "100%"]]),
-               "", f"Stage sum vs end-to-end: {100*(sm/tot-1):+.2f}% "
-               f"({'OK' if abs(sm/tot-1) <= 0.05 else 'outside 5%'}). "
-               f"Server-reported queue_time {mean([b['_queue_time_ms'] for b in bd]):.2f} ms, "
+               "", f"Stage sum vs end-to-end: {100*(sm/tot-1):+.2f}% (the residual row closes the sum; "
+               f"its size is the check: {100*abs(means['sched_other'])/tot:.1f}% of end-to-end is unattributed). "
+               f"Server queue_time {mean([b['_queue_time_ms'] for b in bd]):.2f} ms, "
                f"prefill_launch_delay {mean([b['_prefill_launch_delay_ms'] for b in bd]):.2f} ms.",
                f"Pre-handler time (send → `request_received_ts`, i.e. HTTP + FastAPI parse/validation): "
                f"**{means['http_parse']:.1f} ms** vs {DOC_PRE_HANDLER_MS:.0f} ms documented in docs/inference.md (H100 host).", ""]
+        if tl.get("between_request_gap_ms"):
+            nondec = tot - means["decode"]
+            md += [f"Cross-check: GPU idle gap between consecutive requests' decode phases (nsys) = "
+                   f"{tl['between_request_gap_ms']:.0f} ms; end-to-end minus decode from this table = {nondec:.0f} ms.", ""]
         hbar(figs / "fig1_stage_breakdown.png", [lbl for _, lbl in STAGE_ORDER],
-             [means[k] for k, _ in STAGE_ORDER],
+             [max(means[k], 0) for k, _ in STAGE_ORDER],
              f"Wall-clock per explanation by stage ({gpu}, sequential client)", "ms per explanation")
-        # Same chart without decode so the small stages are readable
-        nd = [(lbl, means[k]) for k, lbl in STAGE_ORDER if k != "decode"]
+        nd = [(lbl, max(means[k], 0)) for k, lbl in STAGE_ORDER if k != "decode"]
         hbar(figs / "fig1b_stage_breakdown_excl_decode.png", [a for a, _ in nd], [b for _, b in nd],
              "Same, decode omitted (non-decode stages)", "ms per explanation", "{:,.2f}")
         md += ["![fig1](figures/fig1_stage_breakdown.png)", "",
                "![fig1b](figures/fig1b_stage_breakdown_excl_decode.png)", ""]
-        tpot = [b["_tpot_ms"] for b in bd if b["_tpot_ms"] == b["_tpot_ms"]]
         ttft = [b["_ttft_ms"] for b in bd]
-        floor_ms = wbytes / (bw * 1e9) * 1e3 if bw else float("nan")
+        ttft_c = [b["_ttft_client_ms"] for b in bd]
+        tok50 = [b["_tok50_ms"] for b in bd if "_tok50_ms" in b]
+        tpot_ts = [b["_tpot_tsderived_ms"] for b in bd if "_tpot_tsderived_ms" in b]
         gen = logs.get("timestamps", {}).get("gen_tps") or []
-        md += ["## Table 2: TTFT, TPOT, decode floor", "",
-               md_table(["metric", "value"], [
-                   ["TTFT mean / p50 / p95 (ms)", f"{mean(ttft):.1f} / {pct(ttft,.5):.1f} / {pct(ttft,.95):.1f}"],
-                   ["TPOT mean / p50 / p95 (ms)", f"{mean(tpot):.2f} / {pct(tpot,.5):.2f} / {pct(tpot,.95):.2f}"],
-                   ["Server log gen throughput (tok/s, mean) → step ms",
-                    f"{mean(gen):.1f} → {1e3/mean(gen):.2f}" if gen else "-"],
-                   [f"Weight bytes read per decode step ({wsrc})", f"{wbytes/1e9:.2f} GB"],
-                   ["Spec DRAM bandwidth (spec)", f"{bw} GB/s" if bw else "unknown GPU"],
-                   ["Analytic floor = bytes ÷ spec bandwidth (ms/step)", f"{floor_ms:.2f}"],
-                   ["Measured TPOT ÷ floor", f"{mean(tpot)/floor_ms:.2f}x" if bw else "-"],
-               ]), ""]
-        tables["tpot_ms"] = mean(tpot)
+        rows = [
+            ["TTFT, server (received → prefill done), mean / p95 (ms)", f"{mean(ttft):.1f} / {pct(ttft,.95):.1f}"],
+            ["TTFT, client (embed start → prefill done), mean / p95 (ms)", f"{mean(ttft_c):.1f} / {pct(ttft_c,.95):.1f}"],
+            [f"(server `prefill_finished_ts` − received = token {FORCE_STREAM_INTERVAL} arrival, mean ms)",
+             f"{mean(tok50):.1f}" if tok50 else "-"],
+        ]
+        if step_ms:
+            rows += [
+                ["TPOT = decode step period, nsys, p50 / p95 (ms)", f"{tl['step_period_ms']:.2f} / {tl['step_period_p95_ms']:.2f}"],
+                ["  of which GPU (CUDA-graph replay), p50 (ms)", f"{tl['step_replay_ms']:.2f}"],
+                ["  of which host gap between steps, p50 (ms)", f"{tl['step_host_gap_ms']:.2f}"],
+            ]
+        rows += [
+            ["TPOT from server stamps, tokens 50→end, mean (ms)", f"{mean(tpot_ts):.2f}" if tpot_ts else "-"],
+            ["Server log gen throughput (tok/s, mean; includes inter-request idle)", f"{mean(gen):.1f}" if gen else "-"],
+            [f"Weight bytes read per decode step ({wsrc}; embedding table excluded)", f"{wbytes/1e9:.2f} GB"],
+            ["Spec DRAM bandwidth (spec)", f"{bw} GB/s" if bw else "unknown GPU"],
+            ["Analytic floor = bytes ÷ spec bandwidth (ms/step)", f"{floor_ms:.2f}"],
+        ]
+        if step_ms and bw:
+            rows += [["GPU step time ÷ floor", f"{tl['step_replay_ms']/floor_ms:.2f}x"],
+                     ["Effective weight-read bandwidth = bytes ÷ GPU step time",
+                      f"{wbytes/1e9/(tl['step_replay_ms']/1e3):,.0f} GB/s ({100*floor_ms/tl['step_replay_ms']:.0f}% of spec)"]]
+        md += ["## Table 2: TTFT, TPOT, decode floor", "", md_table(["metric", "value"], rows), ""]
         tables["floor_ms"] = floor_ms
     else:
         missing.append("server timestamps (stage 5)")
@@ -741,8 +830,12 @@ def analyze(run: Path) -> str:
     if ss_files:
         titles = read_process_titles(run / "pyspy" / "processes.txt")
         prof: dict[str, Counter] = defaultdict(Counter)
+        file_title = {"pyspy_main": "main (http + tokenizer manager)",
+                      "pyspy_scheduler": "sglang::scheduler", "pyspy_detokenizer": "sglang::detokenizer"}
         for f in ss_files:
-            for proc, c in parse_speedscope(f, titles).items():
+            # Single-process files (no --subprocesses) name profiles 'Thread <tid> ...' only.
+            dt = file_title.get(f.name.replace(".speedscope.json", ""))
+            for proc, c in parse_speedscope(f, titles, default_title=dt).items():
                 prof[proc].update(c)
         during = read_jsonl(run / "pyspy" / "client_during_pyspy.jsonl")
         n_expl_90s = None
@@ -756,19 +849,25 @@ def analyze(run: Path) -> str:
                 ms_per = sec * 1e3 / n_expl_90s if n_expl_90s else float("nan")
                 rows.append([proc, stage, sec, f"{100*sec/total:.1f}%", ms_per])
         md += ["## CPU flame graph shares (py-spy, 90 s, 200 Hz, idle samples excluded)", "",
-               "ms/expl = active CPU seconds ÷ explanations completed in the window (estimated from "
-               "the concurrent client log). Threads of one process are summed.", "",
+               "One py-spy per process (py-spy 0.4.4 segfaults with `--subprocesses` on this server). "
+               "Rows are classified by leaf first (what the CPU is doing), then by the innermost SGLang "
+               "stage function. ms/expl = active seconds ÷ explanations completed in the window. Caveats: "
+               "py-spy pauses the process for every sample, which slowed requests (Table 5), so ms/expl "
+               "overstates CPU-bound stages; use the shares and view 1 for magnitudes. "
+               "`gpu_wait (stream synchronize)` is the scheduler blocked on the GPU, not CPU work; "
+               "`recv_requests` at batch size 1 is mostly an idle busy-poll of the ZMQ socket. "
+               "Threads of one process are summed.", "",
                md_table(["process", "stage (by function name)", "CPU s", "share in process", "ms / expl"], rows), ""]
         nat = sorted((run / "pyspy").glob("*_native.speedscope.json"))
         if nat:
             md += ["60 s `--native` captures (open at speedscope.app): "
-                   + ", ".join(f"`pyspy/{p.name}`" for p in nat), ""]
+                   + ", ".join(f"`pyspy/{p.name}`" for p in nat)
+                   + ". If they were taken in blocking mode (no `--nonblocking` in session.log), the "
+                   "scheduler capture stalled the server and is not representative.", ""]
     else:
         missing.append("py-spy flame graphs (stage 4)")
 
     # ── nsys timeline (stage 6)
-    tl_db = run / "nsys_timeline" / "nsys_timeline.sqlite"
-    tl = timeline_analysis(tl_db) if tl_db.exists() else {}
     if tl:
         md += ["## View 2 / Figure 3: GPU timeline (nsys, CUDA graphs traced as one item)", "",
                md_table(["quantity", "value"], [
@@ -776,7 +875,11 @@ def analyze(run: Path) -> str:
                    ["GPU busy", f"{100*tl['busy_frac']:.1f}%"], ["GPU idle", f"{100*tl['idle_frac']:.1f}%"],
                    ["decode (CUDA-graph replays)", f"{100*tl['decode_frac']:.1f}%"],
                    ["prefill + other non-graph work", f"{100*tl['nongraph_frac']:.1f}%"],
-                   ["graph launches", tl["n_graph_launches"]],
+                   ["graph launches (= decode steps)", tl["n_graph_launches"]],
+                   ["decode step: GPU replay / period / host gap, p50 (ms)",
+                    f"{tl.get('step_replay_ms', float('nan')):.2f} / {tl.get('step_period_ms', float('nan')):.2f} / "
+                    f"{tl.get('step_host_gap_ms', float('nan')):.2f}"],
+                   ["GPU idle between requests, p50 (ms)", f"{tl.get('between_request_gap_ms', float('nan')):.0f}"],
                ] + [[f"{k} during decode (all)", f"{v:.1f} ({tl['metrics_all'][k]:.1f})"]
                     for k, v in tl["metrics_decode"].items()]), ""]
         if not tl["metrics_decode"]:

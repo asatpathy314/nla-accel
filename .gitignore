@@ -4,7 +4,12 @@ __pycache__/
 *.pyc
 .pytest_cache/
 hf_cache/
-bench/results/
+bench/results/**
+!bench/results/*/
+!bench/results/*/summary.md
+!bench/results/*/stages.tsv
+!bench/results/*/figures/
+!bench/results/*/figures/*.png
 bench/work/
 *.nsys-rep
 *.sqlite

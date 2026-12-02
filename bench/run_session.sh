@@ -143,11 +143,12 @@ stop_server() {
   fi
   # Leftover sglang processes would hold the GPU. Under nsys --kill=none the server
   # outlives nsys (and the PID above) and is root-owned, hence sudo.
-  for pat in "sglang.launch_server" "sglang::"; do
+  # "[s]glang" so pkill/pgrep never match their own (or sudo's) command line.
+  for pat in "[s]glang.launch_server" "[s]glang::"; do
     sudo -n pkill -INT -f "$pat" 2>/dev/null || pkill -INT -f "$pat" 2>/dev/null
   done
-  for _ in $(seq 1 30); do pgrep -f "sglang::|sglang.launch_server" >/dev/null || break; sleep 1; done
-  for pat in "sglang.launch_server" "sglang::"; do
+  for _ in $(seq 1 30); do pgrep -f "[s]glang::|[s]glang.launch_server" >/dev/null || break; sleep 1; done
+  for pat in "[s]glang.launch_server" "[s]glang::"; do
     sudo -n pkill -KILL -f "$pat" 2>/dev/null || pkill -KILL -f "$pat" 2>/dev/null
   done
   for _ in $(seq 1 30); do
@@ -269,7 +270,9 @@ stage_3() {
 
 stage_4() {
   local d="$OUT/pyspy"; mkdir -p "$d"
-  if [[ -z "$SERVER_PID" ]] || ! curl -sf "$URL/health" >/dev/null; then start_server clean || return 1; fi
+  # Reuse the clean server from stage 3 if it is still up; otherwise start one under
+  # its own name so server_clean.log (the clean passes' log) is never overwritten.
+  if [[ -z "$SERVER_PID" ]] || ! curl -sf "$URL/health" >/dev/null; then start_server pyspy || return 1; fi
   local pid; pid=$(main_server_pid)
   ps -o pid,ppid,args --ppid "$pid" -p "$pid" > "$d/processes.txt"
   ps -eo pid,args | grep "sglang::" | grep -v grep >> "$d/processes.txt"
@@ -279,9 +282,9 @@ stage_4() {
   # py-spy 0.4.4 segfaults with --subprocesses on this server, so attach one py-spy
   # per process (main = HTTP + tokenizer manager, scheduler, detokenizer), in parallel.
   local procs=("main:$pid")
-  local p
-  for t in scheduler detokenizer; do
-    p=$(pgrep -f "^sglang::$t" | head -1); [[ -n "$p" ]] && procs+=("$t:$p")
+  local p proc   # local: the driver loop's globals (s, t, name) must not be clobbered
+  for proc in scheduler detokenizer; do
+    p=$(pgrep -f "^sglang::$proc" | head -1); [[ -n "$p" ]] && procs+=("$proc:$p")
   done
   record_all() {  # record_all <duration> <suffix> [extra py-spy args]
     local dur="$1" sfx="$2"; shift 2
@@ -297,8 +300,10 @@ stage_4() {
   }
   log "py-spy record 90 s, python frames: ${procs[*]}"
   record_all 90 "" || log "WARN: a py-spy python capture failed"
-  log "py-spy record 60 s, --native"
-  record_all 60 "_native" --native || log "WARN: a py-spy native capture failed"
+  # --nonblocking: blocking native unwinding stalled the scheduler for the whole
+  # window on the first run (no request completed), so don't pause the process.
+  log "py-spy record 60 s, --native --nonblocking"
+  record_all 60 "_native" --native --nonblocking || log "WARN: a py-spy native capture failed"
   wait "$cpid"
   stop_server
   ls "$d"/pyspy_main.speedscope.json "$d"/pyspy_scheduler.speedscope.json >/dev/null 2>&1
