@@ -94,9 +94,9 @@ def main() -> None:
 
     tok = AutoTokenizer.from_pretrained(args.model)
     tok.padding_side = "left"
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model, torch_dtype=torch.bfloat16, device_map="cuda")
-    model.eval()
+    # No device_map: that path needs `accelerate`, which the SGLang env doesn't ship.
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16)
+    model.to("cuda").eval()
     special = set(tok.all_special_ids)
 
     prompts = [tok.apply_chat_template([{"role": "user", "content": format_question(q)}],
