@@ -129,8 +129,15 @@ stop_server() {
     for _ in $(seq 1 120); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 1; done
     ${NSYS_SUDO_KILL:-} kill -KILL -- -"$SERVER_PID" 2>/dev/null || true
   fi
-  # Leftover sglang processes (scheduler/detokenizer) would hold the GPU.
-  pkill -f "sglang.launch_server" 2>/dev/null; sudo -n pkill -f "sglang::" 2>/dev/null || pkill -f "sglang::" 2>/dev/null
+  # Leftover sglang processes would hold the GPU. Under nsys --kill=none the server
+  # outlives nsys (and the PID above) and is root-owned, hence sudo.
+  for pat in "sglang.launch_server" "sglang::"; do
+    sudo -n pkill -INT -f "$pat" 2>/dev/null || pkill -INT -f "$pat" 2>/dev/null
+  done
+  for _ in $(seq 1 30); do pgrep -f "sglang::|sglang.launch_server" >/dev/null || break; sleep 1; done
+  for pat in "sglang.launch_server" "sglang::"; do
+    sudo -n pkill -KILL -f "$pat" 2>/dev/null || pkill -KILL -f "$pat" 2>/dev/null
+  done
   for _ in $(seq 1 30); do
     [[ -z "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" ]] && break; sleep 1
   done

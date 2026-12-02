@@ -185,8 +185,14 @@ def classify_stack(frames: list[dict]) -> str:
 PROC_RE = re.compile(r"[Pp]rocess (\d+)")
 
 
-def parse_speedscope(path: Path, titles: dict[int, str]) -> dict:
-    """Returns {process_title: Counter(stage -> samples)} and total sample rate info."""
+def parse_speedscope(path: Path, titles: dict[int, str], rate_hz: float = 200.0) -> dict:
+    """Returns {process_title: Counter(stage -> CPU seconds)}.
+
+    py-spy names each profile 'Process <pid> Thread <tid> "<name>"' and, with
+    --subprocesses, prepends a 'process <pid>:"<cmdline>"' root frame. The root
+    frame is deduplicated across processes (py-spy 0.4 labels every process with
+    the first PID), so the profile name is the authority for the PID. Weights are
+    seconds when unit == 'seconds', else sample counts (converted with rate_hz)."""
     d = json.loads(path.read_text())
     frames = d["shared"]["frames"]
     out: dict[str, Counter] = defaultdict(Counter)
@@ -197,20 +203,20 @@ def parse_speedscope(path: Path, titles: dict[int, str]) -> dict:
             pid = int(m.group(1))
         samples = prof.get("samples", [])
         weights = prof.get("weights") or [1] * len(samples)
+        scale = 1.0 if prof.get("unit") == "seconds" else 1.0 / rate_hz
         for s, w in zip(samples, weights):
             fr = [frames[i] for i in s]
             p = pid
-            # py-spy --subprocesses puts a 'process <pid>:"<cmdline>"' root frame.
-            if fr:
-                rm = PROC_RE.search(fr[0].get("name", ""))
-                if rm:
-                    p = int(rm.group(1))
-                    root = fr[0]["name"]
-                    if "sglang::" in root:
-                        titles.setdefault(p, re.search(r"sglang::\w+", root).group(0))
-                    fr = fr[1:]
+            if fr and fr[0].get("name", "").startswith("process "):
+                if p is None:
+                    rm = PROC_RE.search(fr[0]["name"])
+                    p = int(rm.group(1)) if rm else None
+                    tm = re.search(r"sglang::\w+", fr[0]["name"])
+                    if tm and p is not None:
+                        titles.setdefault(p, tm.group(0))
+                fr = fr[1:]
             title = titles.get(p, f"pid {p}" if p else "unknown")
-            out[title][classify_stack(fr)] += w
+            out[title][classify_stack(fr)] += w * scale
     return out
 
 
@@ -734,7 +740,6 @@ def analyze(run: Path) -> str:
         titles = read_process_titles(run / "pyspy" / "processes.txt")
         prof = parse_speedscope(ss, titles)
         during = read_jsonl(run / "pyspy" / "client_during_pyspy.jsonl")
-        rate = 200.0
         n_expl_90s = None
         if during:
             span = during[-1]["wall_recv"] - during[0]["wall_send"]
@@ -742,13 +747,13 @@ def analyze(run: Path) -> str:
         rows = []
         for proc, c in sorted(prof.items(), key=lambda kv: -sum(kv[1].values())):
             total = sum(c.values())
-            for stage, n in c.most_common():
-                ms_per = n / rate * 1e3 / n_expl_90s if n_expl_90s else float("nan")
-                rows.append([proc, stage, n, f"{100*n/total:.1f}%", ms_per])
+            for stage, sec in c.most_common():
+                ms_per = sec * 1e3 / n_expl_90s if n_expl_90s else float("nan")
+                rows.append([proc, stage, sec, f"{100*sec/total:.1f}%", ms_per])
         md += ["## CPU flame graph shares (py-spy, 90 s, 200 Hz, idle samples excluded)", "",
-               "ms/expl = active samples ÷ rate ÷ explanations completed in the window (estimated from "
-               "the concurrent client log).", "",
-               md_table(["process", "stage (by function name)", "samples", "share in process", "ms / expl"], rows), ""]
+               "ms/expl = active CPU seconds ÷ explanations completed in the window (estimated from "
+               "the concurrent client log). Threads of one process are summed.", "",
+               md_table(["process", "stage (by function name)", "CPU s", "share in process", "ms / expl"], rows), ""]
         if (run / "pyspy" / "pyspy_native.speedscope.json").exists():
             md += ["A 60 s `--native` capture is in `pyspy/pyspy_native.speedscope.json` (open at speedscope.app).", ""]
     else:

@@ -66,22 +66,41 @@ def test_speedscope(tmp_path):
         {"name": "recv_requests", "file": "scheduler.py"},
         {"name": "_run_once", "file": "asyncio/base_events.py"},
     ]
+    # Real py-spy 0.4 layout: one profile per thread named by PID, weights in
+    # seconds, and a root frame that carries the *first* PID for every process.
+    w = 0.005
     ss = {"$schema": "https://www.speedscope.app/file-format-schema.json",
           "shared": {"frames": frames},
           "profiles": [
-              {"type": "sampled", "name": "py-spy", "unit": "none", "startValue": 0, "endValue": 6,
-               "samples": [[0, 1, 2], [0, 1], [0, 3], [4, 5, 6, 7], [4, 5, 6, 7], [4, 5, 8], [0, 9]],
-               "weights": [1, 1, 1, 1, 1, 1, 1]}]}
+              {"type": "sampled", "name": 'Process 100 Thread 100 "MainThread"', "unit": "seconds",
+               "startValue": 0, "endValue": 1,
+               "samples": [[0, 1, 2], [0, 1], [0, 3], [0, 9]], "weights": [w] * 4},
+              {"type": "sampled", "name": 'Process 200 Thread 200 "MainThread"', "unit": "seconds",
+               "startValue": 0, "endValue": 1,
+               "samples": [[0, 5, 6, 7], [0, 5, 6, 7], [0, 5, 8]], "weights": [w] * 3}]}
     p = tmp_path / "x.speedscope.json"
     p.write_text(json.dumps(ss))
-    prof = A.parse_speedscope(p, {100: "main (http + tokenizer manager)"})
+    prof = A.parse_speedscope(p, {100: "main (http + tokenizer manager)", 200: "sglang::scheduler"})
     main = prof["main (http + tokenizer manager)"]
-    assert main["tokenize_one_request"] == 1
-    assert main["generate_request"] == 1
-    assert main["http_parse_validate"] == 1
-    assert main["other"] == 1
+    assert main["tokenize_one_request"] == pytest.approx(w)
+    assert main["generate_request"] == pytest.approx(w)
+    assert main["http_parse_validate"] == pytest.approx(w)
+    assert main["other"] == pytest.approx(w)
     sch = prof["sglang::scheduler"]
-    assert sch["forward_batch_generation"] == 2 and sch["recv_requests"] == 1
+    assert sch["forward_batch_generation"] == pytest.approx(2 * w)
+    assert sch["recv_requests"] == pytest.approx(w)
+
+
+def test_speedscope_sample_units(tmp_path):
+    frames = [{"name": 'process 300:"sglang::detokenizer"', "file": ""},
+              {"name": "event_loop", "file": "detokenizer_manager.py"}]
+    ss = {"shared": {"frames": frames},
+          "profiles": [{"type": "sampled", "name": "py-spy", "unit": "none",
+                        "samples": [[0, 1]] * 4, "weights": [1] * 4}]}
+    p = tmp_path / "y.speedscope.json"
+    p.write_text(json.dumps(ss))
+    prof = A.parse_speedscope(p, {}, rate_hz=200)
+    assert prof["sglang::detokenizer"]["detokenize"] == pytest.approx(4 / 200)
 
 
 def test_process_titles(tmp_path):

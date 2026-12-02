@@ -22,7 +22,10 @@ NLA_REPO_URL="https://github.com/kitft/natural_language_autoencoders"
 NLA_COMMIT="0577769b55ad4fdd96d159e983361b97fa4e7331"
 AV_MODEL="kitft/nla-qwen2.5-7b-L20-av"
 TARGET_MODEL="Qwen/Qwen2.5-7B-Instruct"
-NSYS_PKG="${NSYS_PKG:-nsight-systems}"     # newest from the CUDA repo
+# NVIDIA's versioned package. Lambda's own "nsight-systems" (2024.6.2, apt priority
+# 1001) hung after --duration with --kill=none on this setup.
+NSYS_PKG="${NSYS_PKG:-nsight-systems-2025.6.3}"
+NSYS_VERSION="${NSYS_PKG#nsight-systems-}"
 NCU_PKG="${NCU_PKG:-nsight-compute}"
 
 # ── Env ─────────────────────────────────────────────────────────────────────
@@ -71,7 +74,7 @@ git -C "$NLA_DIR" checkout -q "$NLA_COMMIT" || die "cannot check out NLA commit 
 log "NLA repo at $(git -C "$NLA_DIR" rev-parse HEAD)"
 
 # ── 3. Nsight Systems / Compute ────────────────────────────────────────────
-if ! command -v nsys >/dev/null || ! command -v ncu >/dev/null; then
+if [[ ! -x "/opt/nvidia/nsight-systems/$NSYS_VERSION/bin/nsys" ]] || ! command -v ncu >/dev/null; then
   log "installing Nsight Systems + Compute from the NVIDIA CUDA apt repo"
   if ! dpkg -s cuda-keyring >/dev/null 2>&1; then
     . /etc/os-release
@@ -86,13 +89,14 @@ if ! command -v nsys >/dev/null || ! command -v ncu >/dev/null; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$NSYS_PKG" "$NCU_PKG" \
     || die "apt install of Nsight failed"
   # Packages install under /opt/nvidia/...; expose the binaries.
-  for b in nsys ncu; do
-    if ! command -v $b >/dev/null; then
-      p=$(ls -d /opt/nvidia/nsight-*/*/bin/$b /opt/nvidia/nsight-*/*/$b /usr/local/cuda/bin/$b 2>/dev/null | sort -V | tail -1 || true)
-      [[ -n "$p" ]] && sudo ln -sf "$p" /usr/local/bin/$b
-    fi
-  done
+  if ! command -v ncu >/dev/null; then
+    p=$(ls -d /opt/nvidia/nsight-compute/*/ncu /usr/local/cuda/bin/ncu 2>/dev/null | sort -V | tail -1 || true)
+    [[ -n "$p" ]] && sudo ln -sf "$p" /usr/local/bin/ncu
+  fi
 fi
+# /usr/local/bin comes before /usr/bin on PATH, so this wins over a distro nsys.
+sudo ln -sf "/opt/nvidia/nsight-systems/$NSYS_VERSION/bin/nsys" /usr/local/bin/nsys
+hash -r
 command -v nsys >/dev/null || die "nsys not on PATH after install"
 log "$(nsys --version)"
 command -v ncu >/dev/null && log "$(ncu --version | tail -1)" || log "ncu missing (only needed for session 2)"
