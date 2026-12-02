@@ -35,8 +35,10 @@ done
 # ── Config ──────────────────────────────────────────────────────────────────
 [[ -f .env ]] && { set -a; source .env; set +a; }
 export HF_HOME="${HF_HOME:-$PROJ/hf_cache}"
-export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"      # models were fetched by setup_vm.sh
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}"      # as released: online (offline mode only adds retry noise)
 export PYTHONUNBUFFERED=1
+# FlashInfer JIT-builds kernels with `ninja`, which lives in the venv's bin.
+export PATH="$PROJ/.venv/bin:$PATH"
 PY="$PROJ/.venv/bin/python"
 PYSPY="$PROJ/.venv/bin/py-spy"
 MODEL="kitft/nla-qwen2.5-7b-L20-av"
@@ -156,8 +158,11 @@ client() {  # client <label> <out.jsonl> [client args...]
     --parquet "$PARQUET" --out "$out" --label "$label" "$@"
 }
 
-startup_seconds() {  # largest measured start-up time so far (default 120)
-  [[ -f "$OUT/server_startup.tsv" ]] && sort -k2 -n "$OUT/server_startup.tsv" | tail -1 | cut -f2 || echo 120
+startup_seconds() {  # start-up of the unwrapped 'clean' server (the smoke start includes one-time JIT)
+  local s=""
+  [[ -f "$OUT/server_startup.tsv" ]] && s=$(awk -F'\t' '$1=="clean"{print $2}' "$OUT/server_startup.tsv" | tail -1)
+  [[ -z "$s" && -f "$OUT/server_startup.tsv" ]] && s=$(sort -t$'\t' -k2 -n "$OUT/server_startup.tsv" | tail -1 | cut -f2)
+  echo "${s:-120}"
 }
 
 DMON_PID=""
