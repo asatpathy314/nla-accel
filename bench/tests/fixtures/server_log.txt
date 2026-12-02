@@ -1,0 +1,7 @@
+[2026-12-02 02:00:01] server_args=ServerArgs(model_path='kitft/nla-qwen2.5-7b-L20-av', tokenizer_path='kitft/nla-qwen2.5-7b-L20-av', attention_backend='flashinfer', sampling_backend='flashinfer', disable_radix_cache=True, mem_fraction_static=0.85)
+[2026-12-02 02:00:40] Prefill batch, #new-seq: 1, #new-token: 125, #cached-token: 0, token usage: 0.00, #running-req: 0, #queue-req: 0, 
+[2026-12-02 02:00:41] Decode batch, #running-req: 1, #token: 165, token usage: 0.00, cuda graph: True, gen throughput (token/s): 88.31, #queue-req: 0, 
+[2026-12-02 02:00:41] Decode batch, #running-req: 1, #token: 205, token usage: 0.00, cuda graph: True, gen throughput (token/s): 90.02, #queue-req: 0, 
+[2026-12-02 02:00:42] Prefill batch, #new-seq: 1, #new-token: 125, #cached-token: 0, token usage: 0.00, #running-req: 0, #queue-req: 0, 
+[2026-12-02 02:00:42] INFO:     127.0.0.1:51234 - "POST /generate HTTP/1.1" 200 OK
+[2026-12-02 02:00:43] Decode batch, #running-req: 1, #token: 170, token usage: 0.00, cuda graph: False, gen throughput (token/s): 41.50, #queue-req: 0, 
