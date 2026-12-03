@@ -1,0 +1,40 @@
+trace,precision,mode,batch_size,class,share
+trace_bf16_node,bf16,node,1,gemm bf16,0.8942311098088271
+trace_bf16_node,bf16,node,1,attention,0.061921033186843145
+trace_bf16_node,bf16,node,1,norms/elementwise,0.03334630853610893
+trace_bf16_node,bf16,node,1,gemm other,0.007257557734056131
+trace_bf16_node,bf16,node,1,sampling,0.002083389250736604
+trace_bf16_node,bf16,node,1,other,0.001160601483428054
+trace_bf16_node,bf16,node,64,gemm bf16,0.8693142474840936
+trace_bf16_node,bf16,node,64,attention,0.059191140369453374
+trace_bf16_node,bf16,node,64,norms/elementwise,0.0561507420400249
+trace_bf16_node,bf16,node,64,gemm other,0.009040174273812023
+trace_bf16_node,bf16,node,64,sampling,0.00534042900007749
+trace_bf16_node,bf16,node,64,other,0.0009632668325386718
+trace_bf16_node,bf16,node,1024,gemm bf16,0.8358510378677362
+trace_bf16_node,bf16,node,1024,attention,0.08906841528612494
+trace_bf16_node,bf16,node,1024,norms/elementwise,0.06428637518362976
+trace_bf16_node,bf16,node,1024,sampling,0.010215099823291702
+trace_bf16_node,bf16,node,1024,other,0.0005158337091736796
+trace_bf16_node,bf16,node,1024,gemm other,6.323813004368691e-05
+trace_int8_node,int8,node,1,gemm int8,0.7282710393185283
+trace_int8_node,int8,node,1,attention,0.08834262746174455
+trace_int8_node,int8,node,1,gemm bf16,0.08822201713791901
+trace_int8_node,int8,node,1,activation quantization,0.07059684771923334
+trace_int8_node,int8,node,1,norms/elementwise,0.019885602194514542
+trace_int8_node,int8,node,1,sampling,0.0030620697917371083
+trace_int8_node,int8,node,1,other,0.0016197963763231007
+trace_int8_node,int8,node,64,gemm int8,0.7031981087924719
+trace_int8_node,int8,node,64,attention,0.08916335425203478
+trace_int8_node,int8,node,64,activation quantization,0.08069873298165538
+trace_int8_node,int8,node,64,gemm bf16,0.07561362585464322
+trace_int8_node,int8,node,64,norms/elementwise,0.04232100197003966
+trace_int8_node,int8,node,64,sampling,0.007609857057712903
+trace_int8_node,int8,node,64,other,0.001395319091442195
+trace_int8_node,int8,node,1024,gemm int8,0.6474953669494875
+trace_int8_node,int8,node,1024,attention,0.12861829860993942
+trace_int8_node,int8,node,1024,activation quantization,0.12179841221017423
+trace_int8_node,int8,node,1024,gemm bf16,0.060461082310747136
+trace_int8_node,int8,node,1024,norms/elementwise,0.02631257462627367
+trace_int8_node,int8,node,1024,sampling,0.014560576925407171
+trace_int8_node,int8,node,1024,other,0.0007536883679708137

@@ -10,6 +10,8 @@ bench/results/**
 !bench/results/*/stages.tsv
 !bench/results/*/figures/
 !bench/results/*/figures/*.png
+!bench/results/*/data/
+!bench/results/*/data/*
 bench/work/
 *.nsys-rep
 *.sqlite
@@ -18,3 +20,6 @@ external/
 bench/logs/
 .uv_cache/
 .ssh/
+.venv-vllm/
+.venv-llmc/
+.uv_python/

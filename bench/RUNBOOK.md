@@ -75,3 +75,35 @@ scp ubuntu@<vm-ip>:/path/to/comp-arch-proj/bench/results/<run>.tar.gz .
   stage 8 to `--disable-decode-cuda-graph --disable-prefill-cuda-graph` and the pin in
   `setup_vm.sh`.
 - **Session 2 (Nsight Compute)** is not in this driver; it needs the kernel names from Table 4a.
+
+## vLLM session (engine switch, batch sweep, int8)
+
+After the baseline setup above:
+
+```bash
+bash bench/setup_vllm.sh 2>&1 | tee bench/logs/setup_vllm.log   # .venv-vllm, .venv-llmc, AR checkpoint (~15 min on NFS)
+.venv/bin/python bench/extend_workload.py                        # once: 1,000 -> 1,100 real vectors
+tmux new -s nla
+bash bench/run_vllm_session.sh 2>&1 | tee bench/logs/vllm_session.log   # ~3 h, unattended
+```
+
+Stages: 0 env, 1 prep (workload, fixed prompt embedding), 2 checks bf16, 3 checks int8 (builds
+`bench/work/av_int8_w8a8`, short kernel trace), 4 AR check, 5 bf16 sweep, 6 token-budget
+sensitivity, 7 int8 sweep, 8 quality (two seeds per precision + AR scores), 9 kernel traces,
+10 summary + tarball. `--stages`, `--resume <run>`, `--tag`, `--dry-run` as in `run_session.sh`.
+A stage whose check stage failed is skipped; everything else still runs.
+
+Results: `bench/results/<date>_<GPU>_vllm<ver>[_tag]/` with `summary.md` (comparison table
+first), `figures/`, one folder per stage (`engine.log`, per-request `pass*.jsonl`,
+`batches.jsonl`), `quality/`, `trace_*/`. Re-run the analysis alone:
+`.venv/bin/python bench/analyze_vllm.py bench/results/<run> --baseline bench/results/<sglang run>`.
+
+Pieces: `vllm_bench.py` (in-process engine: checks / sweep / quality / trace), `vllm_lib.py`
+(pure helpers), `build_prompt_base.py` (released client builds the prompt embedding, in
+`.venv`), `build_int8.py` (`.venv-llmc`), `score_ar.py` (released `NLACritic`, in `.venv`),
+`analyze_vllm.py`.
+
+Data for redrawing figures away from the GPU box is exported to `<run>/data/` (small CSVs,
+kept in git) by stage 10, or by hand:
+`.venv/bin/python bench/export_graph_data.py <run> --baseline <sglang run>`. Columns are
+described in the script's docstring.
